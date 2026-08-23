@@ -37,7 +37,7 @@ describe('buildAggregationQuery', () => {
     ]);
   });
 
-  it('returns null groups and omits empty buckets for an ungrouped query', () => {
+  it('uses only rollups for minute-aligned bounds', () => {
     const query = buildAggregationQuery({
       since: '2026-08-01T00:00:00Z',
       until: '2026-08-02T00:00:00Z',
@@ -49,7 +49,8 @@ describe('buildAggregationQuery', () => {
     expect(query.text).toContain('FROM log_minute_aggregates');
     expect(query.text).toContain('first_full_minute');
     expect(query.text).toContain('last_full_minute');
-    expect(query.text).toContain('UNION ALL');
+    expect(query.text).not.toContain('FROM logs');
+    expect(query.text).not.toContain('UNION ALL');
     expect(query.text).not.toContain('generate_series');
     expect(query.values).toEqual([
       '2026-08-01T00:00:00Z',
@@ -58,7 +59,7 @@ describe('buildAggregationQuery', () => {
     ]);
   });
 
-  it('parameterizes service and level on both rollup and boundary reads', () => {
+  it('parameterizes service and level on rollups and both narrow edge reads', () => {
     const query = buildAggregationQuery({
       service: "api' OR true --",
       level: 'warn',
@@ -69,8 +70,16 @@ describe('buildAggregationQuery', () => {
       groupBy: 'level',
     });
 
-    expect(query.text.match(/service = \$4/g)).toHaveLength(2);
-    expect(query.text.match(/level = \$5/g)).toHaveLength(2);
+    expect(query.text.match(/service = \$4/g)).toHaveLength(3);
+    expect(query.text.match(/level = \$5/g)).toHaveLength(3);
+    expect(query.text.match(/UNION ALL/g)).toHaveLength(2);
+    expect(query.text).toContain(
+      'event_timestamp < LEAST(until, first_full_minute)',
+    );
+    expect(query.text).toContain(
+      'event_timestamp >= GREATEST(since, last_full_minute)',
+    );
+    expect(query.text).not.toContain('OR event_timestamp');
     expect(query.text).toContain('level AS group_value');
     expect(query.text).not.toContain("api' OR true --");
     expect(query.values).toEqual([
@@ -80,5 +89,56 @@ describe('buildAggregationQuery', () => {
       "api' OR true --",
       'warn',
     ]);
+  });
+
+  it('reads only the leading raw edge when until is minute-aligned', () => {
+    const query = buildAggregationQuery({
+      since: '2026-08-01T00:00:00.000001Z',
+      until: '2026-08-01T01:00:00Z',
+      attributes: [],
+      bucket: '1m',
+    });
+
+    expect(query.text.match(/UNION ALL/g)).toHaveLength(1);
+    expect(query.text).toContain(
+      'event_timestamp < LEAST(until, first_full_minute)',
+    );
+    expect(query.text).not.toContain(
+      'event_timestamp >= GREATEST(since, last_full_minute)',
+    );
+  });
+
+  it('reads only the trailing raw edge when since is minute-aligned', () => {
+    const query = buildAggregationQuery({
+      since: '2026-08-01T00:00:00Z',
+      until: '2026-08-01T01:00:00.000001Z',
+      attributes: [],
+      bucket: '1m',
+    });
+
+    expect(query.text.match(/UNION ALL/g)).toHaveLength(1);
+    expect(query.text).not.toContain(
+      'event_timestamp < LEAST(until, first_full_minute)',
+    );
+    expect(query.text).toContain(
+      'event_timestamp >= GREATEST(since, last_full_minute)',
+    );
+  });
+
+  it('does not double count when both partial bounds share a minute', () => {
+    const query = buildAggregationQuery({
+      since: '2026-08-01T00:00:15Z',
+      until: '2026-08-01T00:00:45Z',
+      attributes: [],
+      bucket: '1m',
+    });
+
+    expect(query.text.match(/UNION ALL/g)).toHaveLength(1);
+    expect(query.text).toContain(
+      'event_timestamp < LEAST(until, first_full_minute)',
+    );
+    expect(query.text).not.toContain(
+      'event_timestamp >= GREATEST(since, last_full_minute)',
+    );
   });
 });

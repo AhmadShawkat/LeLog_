@@ -8,6 +8,9 @@ const bucketIntervals = {
   '1d': '1 day',
 } as const;
 
+const minuteMilliseconds = 60_000;
+const fractionalSecondsPattern = /\.(\d+)(?:Z|[+-]\d{2}:\d{2})$/;
+
 export function buildAggregationQuery(
   filters: AggregationFilters,
 ): BuiltLogQuery {
@@ -70,6 +73,10 @@ function buildRollupAggregationQuery(
   const rawFilters = sharedFilters.map((filter) => `AND ${filter}`).join('\n');
   const groupExpression =
     filters.groupBy === undefined ? 'NULL::text' : filters.groupBy;
+  const rawEdgeQueries = buildRawEdgeQueries(filters, rawFilters);
+  const rawEdgeUnions = rawEdgeQueries
+    .map((query) => `\n\n    UNION ALL\n\n${query}`)
+    .join('');
 
   return {
     text: `
@@ -102,28 +109,7 @@ function buildRollupAggregationQuery(
     WHERE bucket_start >= first_full_minute
       AND bucket_start < last_full_minute
       ${rollupFilters}
-
-    UNION ALL
-
-    SELECT
-      date_bin(
-        INTERVAL '1 minute',
-        event_timestamp,
-        TIMESTAMPTZ '2001-01-01 00:00:00+00'
-      ) AS minute_start,
-      service,
-      level,
-      COUNT(*)::bigint AS count
-    FROM logs
-    CROSS JOIN bounds
-    WHERE event_timestamp >= since
-      AND event_timestamp < until
-      AND (
-        event_timestamp < first_full_minute
-        OR event_timestamp >= last_full_minute
-      )
-      ${rawFilters}
-    GROUP BY minute_start, service, level
+    ${rawEdgeUnions}
   )
   SELECT
     date_bin(
@@ -139,4 +125,64 @@ function buildRollupAggregationQuery(
 `,
     values,
   };
+}
+
+function buildRawEdgeQueries(
+  filters: AggregationFilters,
+  rawFilters: string,
+): string[] {
+  const sinceMilliseconds = Date.parse(filters.since);
+  const untilMilliseconds = Date.parse(filters.until);
+  const sinceIsAligned = isMinuteAligned(filters.since, sinceMilliseconds);
+  const untilIsAligned = isMinuteAligned(filters.until, untilMilliseconds);
+  const sameMinute =
+    Math.floor(sinceMilliseconds / minuteMilliseconds) ===
+    Math.floor(untilMilliseconds / minuteMilliseconds);
+
+  const queries: string[] = [];
+  if (!sinceIsAligned) {
+    queries.push(
+      buildRawEdgeQuery(
+        'event_timestamp >= since\n      AND event_timestamp < LEAST(until, first_full_minute)',
+        rawFilters,
+      ),
+    );
+  }
+  if (!untilIsAligned && (sinceIsAligned || !sameMinute)) {
+    queries.push(
+      buildRawEdgeQuery(
+        'event_timestamp >= GREATEST(since, last_full_minute)\n      AND event_timestamp < until',
+        rawFilters,
+      ),
+    );
+  }
+
+  return queries;
+}
+
+function isMinuteAligned(
+  value: string,
+  timestampMilliseconds: number,
+): boolean {
+  if (timestampMilliseconds % minuteMilliseconds !== 0) return false;
+
+  const fractionalSeconds = fractionalSecondsPattern.exec(value)?.[1] ?? '';
+  return [...fractionalSeconds].every((digit) => digit === '0');
+}
+
+function buildRawEdgeQuery(rangeFilter: string, rawFilters: string): string {
+  return `    SELECT
+      date_bin(
+        INTERVAL '1 minute',
+        event_timestamp,
+        TIMESTAMPTZ '2001-01-01 00:00:00+00'
+      ) AS minute_start,
+      service,
+      level,
+      COUNT(*)::bigint AS count
+    FROM logs
+    CROSS JOIN bounds
+    WHERE ${rangeFilter}
+      ${rawFilters}
+    GROUP BY minute_start, service, level`;
 }
